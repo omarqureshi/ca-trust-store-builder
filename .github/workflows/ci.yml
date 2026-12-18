@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Lint
+        run: shellcheck --severity=warning bin/trust-store
+
+      - name: Check environments
+        run: bin/trust-store check
+
+      - name: Build CA files
+        id: build
+        run: |
+          if [ -n "$(find environments -mindepth 1 -maxdepth 1 -type d)" ]; then
+            bin/trust-store build --all
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No environments defined yet."
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.built == 'true'
+        with:
+          name: ca-bundles
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,572 @@
+#!/usr/bin/env bash
+#
+# trust-store - manage per-environment CA trust stores.
+#
+#   ca-certificates/   one PEM per CA, copied from an Amazon Linux 2 image (generated)
+#   additional/        extra certificates managed by hand
+#   environments/ENV/  symlinks into the two directories above
+#   dist/ENV/          built CA files (not committed)
+#
+set -euo pipefail
+
+ROOT="${TRUST_STORE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+CA_DIR="$ROOT/ca-certificates"
+ADDITIONAL_DIR="$ROOT/additional"
+ENV_DIR="$ROOT/environments"
+DIST_DIR="${TRUST_STORE_DIST:-$ROOT/dist}"
+
+DEFAULT_IMAGE="public.ecr.aws/amazonlinux/amazonlinux:2"
+IMAGE_BUNDLE_PATH="/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+EXPIRY_WARN_DAYS="${TRUST_STORE_EXPIRY_WARN_DAYS:-30}"
+
+TMP=""
+cleanup() { [[ -z "$TMP" ]] || rm -rf "$TMP"; }
+trap cleanup EXIT
+make_tmp() { [[ -n "$TMP" ]] || TMP="$(mktemp -d)"; }
+
+info() { printf '%s\n' "$*" >&2; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+err()  { printf 'error: %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: trust-store <command> [options]
+
+Commands:
+  sync [--image IMAGE] [--update] [--bundle FILE] [--min N]
+        Refresh ca-certificates/ from the CA bundle of a docker image
+        (default: Amazon Linux 2). --update upgrades the ca-certificates
+        package inside the container first. --bundle reads a local PEM
+        bundle instead of using docker.
+  certs [PATTERN]
+        List available certificates (ca-certificates/ and additional/).
+  link ENV PATTERN...
+        Symlink matching certificates into environments/ENV/.
+  unlink ENV PATTERN...
+        Remove matching symlinks from environments/ENV/.
+  show ENV
+        List the certificates an environment trusts.
+  check [ENV...]
+        Validate additional/ and the environments (default: all).
+  build [-o FILE] ENV | build --all
+        Build the CA file for an environment (default output:
+        dist/ENV/ca-bundle.pem; "-o -" writes to stdout).
+  verify ENV [HOST[:PORT]...]
+        Check that TLS endpoints verify against the environment's CA file.
+        Without hosts, reads environments/ENV/endpoints.
+  find-ca HOST[:PORT]...
+        Show which available certificates anchor an endpoint's chain,
+        i.e. what to link so that the endpoint verifies.
+
+PATTERN is a shell glob matched against certificate names (file name
+without .pem), e.g. 'digicert-global-root-g2*' or '*'.
+EOF
+}
+
+# ---------------------------------------------------------------- helpers
+
+# cert_info FILE -> sets CERT_LABEL, CERT_FP (sha256, lowercase hex), CERT_END
+cert_info() {
+  local out
+  out="$(openssl x509 -in "$1" -noout -fingerprint -sha256 -enddate \
+          -subject -nameopt multiline,utf8,-esc_msb 2>/dev/null)" || return 1
+  CERT_FP="$(sed -n 's/^[A-Za-z0-9]* Fingerprint=//p' <<<"$out" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+  CERT_END="$(sed -n 's/^notAfter=//p' <<<"$out")"
+  CERT_LABEL="$(awk '
+    function val(s) { sub(/^[^=]*= /, "", s); return s }
+    /^ +commonName / { cn = val($0) }
+    /^ +organizationalUnitName / { ou = val($0) }
+    /^ +organizationName / { o = val($0) }
+    END { print (cn != "" ? cn : (ou != "" ? ou : o)) }' <<<"$out")"
+  [[ -n "$CERT_FP" ]]
+}
+
+slugify() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9' '-' \
+    | sed -e 's/^-*//' -e 's/-*$//'
+}
+
+# split_bundle FILE OUTDIR -> one file per certificate, prints the count
+split_bundle() {
+  awk -v dir="$2" '
+    { sub(/\r$/, "") }
+    /^-----BEGIN CERTIFICATE-----/ { n++; f = sprintf("%s/%05d.pem", dir, n); inside = 1 }
+    inside { print > f }
+    /^-----END CERTIFICATE-----/ { if (inside) close(f); inside = 0 }
+    END { print n + 0 }' "$1"
+}
+
+count_certs() { grep -c -- '-----BEGIN CERTIFICATE-----' "$1" || true; }
+
+is_expired()     { ! openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1; }
+expires_within() { ! openssl x509 -in "$1" -noout -checkend "$(( $2 * 86400 ))" >/dev/null 2>&1; }
+
+# Flags that stop openssl from also trusting the system's own CA locations.
+# -no-CAstore only exists in OpenSSL 3, where it is needed.
+ISOLATE=(-no-CApath)
+if openssl verify -help 2>&1 | grep -q -- '-no-CAstore'; then
+  ISOLATE+=(-no-CAstore)
+fi
+
+valid_env_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+require_env() {
+  valid_env_name "$1" || die "invalid environment name: $1"
+  [[ -d "$ENV_DIR/$1" ]] || die "no such environment: $1 (create it with: trust-store link $1 PATTERN...)"
+}
+
+list_envs() {
+  local d
+  for d in "$ENV_DIR"/*/; do
+    [[ -d "$d" ]] && basename "$d"
+  done
+  return 0
+}
+
+# source_of REALPATH -> "ca-certificates" | "additional" | ""
+source_of() {
+  case "$1" in
+    "$CA_REAL"/*) echo ca-certificates ;;
+    "$ADDITIONAL_REAL"/*) echo additional ;;
+    *) echo "" ;;
+  esac
+}
+
+resolve_dirs() {
+  mkdir -p "$CA_DIR" "$ADDITIONAL_DIR" "$ENV_DIR"
+  CA_REAL="$(realpath "$CA_DIR")"
+  ADDITIONAL_REAL="$(realpath "$ADDITIONAL_DIR")"
+}
+
+# matching_certs PATTERN -> paths in ca-certificates/ and additional/
+matching_certs() {
+  local pattern="${1%.pem}" dir f
+  for dir in "$CA_DIR" "$ADDITIONAL_DIR"; do
+    for f in "$dir"/*.pem; do
+      [[ -f "$f" ]] || continue
+      # shellcheck disable=SC2053  # glob match is intended
+      [[ "$(basename "$f" .pem)" == $pattern ]] && printf '%s\n' "$f"
+    done
+  done
+  return 0
+}
+
+# ------------------------------------------------------------------- sync
+
+cmd_sync() {
+  local image="$DEFAULT_IMAGE" update=0 bundle="" min=50
+  while (( $# )); do
+    case "$1" in
+      --image) image="${2:?--image needs a value}"; shift 2 ;;
+      --update) update=1; shift ;;
+      --bundle) bundle="${2:?--bundle needs a value}"; shift 2 ;;
+      --min) min="${2:?--min needs a value}"; shift 2 ;;
+      *) die "sync: unknown argument: $1" ;;
+    esac
+  done
+  resolve_dirs
+  make_tmp
+  local raw="$TMP/raw" src_image src_digest="" src_package=""
+
+  if [[ -n "$bundle" ]]; then
+    [[ -f "$bundle" ]] || die "bundle not found: $bundle"
+    cp "$bundle" "$raw"
+    src_image="file:$(basename "$bundle")"
+  else
+    command -v docker >/dev/null || die "docker is required (or pass --bundle FILE)"
+    info "Pulling $image"
+    docker pull --quiet "$image" >&2
+    local script="rpm -q ca-certificates; cat $IMAGE_BUNDLE_PATH"
+    (( update )) && script="yum -y -q update ca-certificates >&2; $script"
+    docker run --rm --entrypoint /bin/sh "$image" -ec "$script" >"$raw"
+    src_image="$image"
+    src_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$image")"
+    src_package="$(head -n 1 "$raw")"
+  fi
+
+  mkdir "$TMP/split" "$TMP/stage"
+  local total
+  total="$(split_bundle "$raw" "$TMP/split")"
+  (( total >= min )) || die "only $total certificates found, expected at least $min; leaving ca-certificates/ untouched"
+
+  local f name subject
+  for f in "$TMP/split"/*.pem; do
+    cert_info "$f" || die "could not parse certificate $(basename "$f") from the bundle"
+    name="$(slugify "$CERT_LABEL")"
+    name="${name:-unnamed}-${CERT_FP:0:8}.pem"
+    subject="$(openssl x509 -in "$f" -noout -subject -nameopt oneline,utf8,-esc_msb | sed 's/^subject= *//')"
+    {
+      printf '# Subject:   %s\n# SHA-256:   %s\n# Not After: %s\n' "$subject" "$CERT_FP" "$CERT_END"
+      openssl x509 -in "$f"
+    } >"$TMP/stage/$name"
+  done
+
+  (cd "$CA_DIR" && ls -1 -- *.pem 2>/dev/null || true) | sort >"$TMP/before"
+  (cd "$TMP/stage" && ls -1 -- *.pem) | sort >"$TMP/after"
+
+  find "$CA_DIR" -maxdepth 1 -type f -name '*.pem' -delete
+  cp "$TMP/stage"/*.pem "$CA_DIR/"
+  {
+    echo "# Generated by bin/trust-store sync - do not edit this directory by hand."
+    echo "image: $src_image"
+    [[ -z "$src_digest" ]] || echo "digest: $src_digest"
+    [[ -z "$src_package" ]] || echo "package: $src_package"
+    echo "certificates: $(wc -l <"$TMP/after" | tr -d ' ')"
+  } >"$CA_DIR/SOURCE"
+
+  local added removed
+  added="$(comm -13 "$TMP/before" "$TMP/after")"
+  removed="$(comm -23 "$TMP/before" "$TMP/after")"
+  echo "Source: $src_image${src_package:+ ($src_package)}"
+  echo "Certificates: $(wc -l <"$TMP/after" | tr -d ' ')"
+  if [[ -z "$added$removed" ]]; then
+    echo "No certificates added or removed."
+  else
+    [[ -z "$added" ]] || { echo; echo "Added:"; sed 's/^/  + /' <<<"$added"; }
+    [[ -z "$removed" ]] || { echo; echo "Removed:"; sed 's/^/  - /' <<<"$removed"; }
+  fi
+
+  local link broken=0
+  while IFS= read -r link; do
+    (( broken )) || { echo; echo "Environment symlinks broken by this sync:"; }
+    broken=1
+    echo "  ! ${link#"$ROOT"/} -> $(readlink "$link")"
+  done < <(find "$ENV_DIR" -mindepth 2 -maxdepth 2 -xtype l | sort)
+  return 0
+}
+
+# ---------------------------------------------------------- certs / show
+
+print_cert_row() { # FILE SOURCE
+  local state=""
+  if cert_info "$1"; then
+    if is_expired "$1"; then state="EXPIRED"; fi
+    printf '%-62s %-16s %s %s\n' "$(basename "$1" .pem)" "$2" "$CERT_END" "$state"
+  else
+    printf '%-62s %-16s %s\n' "$(basename "$1" .pem)" "$2" "UNREADABLE"
+  fi
+}
+
+cmd_certs() {
+  resolve_dirs
+  local f found=0
+  while IFS= read -r f; do
+    found=1
+    print_cert_row "$f" "$(basename "$(dirname "$f")")"
+  done < <(matching_certs "${1:-*}")
+  (( found )) || die "no certificates match '${1:-*}'"
+}
+
+cmd_show() {
+  (( $# == 1 )) || die "usage: trust-store show ENV"
+  resolve_dirs
+  require_env "$1"
+  local f real
+  for f in "$ENV_DIR/$1"/*.pem; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    if real="$(realpath -e "$f" 2>/dev/null)"; then
+      print_cert_row "$f" "$(source_of "$real")"
+    else
+      printf '%-62s %s\n' "$(basename "$f" .pem)" "BROKEN -> $(readlink "$f")"
+    fi
+  done
+}
+
+# ---------------------------------------------------------- link / unlink
+
+cmd_link() {
+  (( $# >= 2 )) || die "usage: trust-store link ENV PATTERN..."
+  local env="$1"; shift
+  valid_env_name "$env" || die "invalid environment name: $env"
+  resolve_dirs
+  local pattern f name target dest matches
+  # Resolve everything first so a bad pattern changes nothing.
+  local -a todo=()
+  for pattern in "$@"; do
+    matches="$(matching_certs "$pattern")"
+    [[ -n "$matches" ]] || die "no certificates match '$pattern' (see: trust-store certs)"
+    while IFS= read -r f; do todo+=("$f"); done <<<"$matches"
+  done
+  mkdir -p "$ENV_DIR/$env"
+  for f in "${todo[@]}"; do
+    name="$(basename "$f")"
+    target="../../$(basename "$(dirname "$f")")/$name"
+    dest="$ENV_DIR/$env/$name"
+    if [[ -L "$dest" ]]; then
+      [[ "$(readlink "$dest")" == "$target" ]] && continue
+      die "$env/$name already links to $(readlink "$dest"); the same name exists in both ca-certificates/ and additional/"
+    fi
+    [[ ! -e "$dest" ]] || die "$env/$name exists and is not a symlink"
+    ln -s "$target" "$dest"
+    echo "linked $env/$name -> $target"
+  done
+}
+
+cmd_unlink() {
+  (( $# >= 2 )) || die "usage: trust-store unlink ENV PATTERN..."
+  local env="$1"; shift
+  resolve_dirs
+  require_env "$env"
+  local pattern f found
+  for pattern in "$@"; do
+    pattern="${pattern%.pem}"
+    found=0
+    for f in "$ENV_DIR/$env"/*.pem; do
+      [[ -L "$f" ]] || continue
+      # shellcheck disable=SC2053  # glob match is intended
+      [[ "$(basename "$f" .pem)" == $pattern ]] || continue
+      rm "$f"
+      found=1
+      echo "unlinked $env/$(basename "$f")"
+    done
+    (( found )) || die "nothing in $env matches '$pattern'"
+  done
+}
+
+# ------------------------------------------------------------------ check
+
+CHECK_ERRORS=0
+check_err() { err "$*"; CHECK_ERRORS=$(( CHECK_ERRORS + 1 )); }
+
+check_additional() {
+  local f
+  for f in "$ADDITIONAL_DIR"/*.pem; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    local rel
+    rel="additional/$(basename "$f")"
+    if [[ -L "$f" ]]; then check_err "$rel: must be a regular file, not a symlink"; continue; fi
+    if [[ "$(count_certs "$f")" != 1 ]]; then check_err "$rel: must contain exactly one certificate"; continue; fi
+    if ! cert_info "$f"; then check_err "$rel: not a readable X.509 certificate"; continue; fi
+    if is_expired "$f"; then
+      warn "$rel: expired on $CERT_END"
+    elif expires_within "$f" "$EXPIRY_WARN_DAYS"; then
+      warn "$rel: expires on $CERT_END"
+    fi
+  done
+}
+
+# check_env ENV -> fills ENV_CERTS with the usable (resolved, unexpired) files
+check_env() {
+  local env="$1" f rel real target count=0
+  ENV_CERTS=()
+  for f in "$ENV_DIR/$env"/*.pem; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    rel="environments/$env/$(basename "$f")"
+    count=$(( count + 1 ))
+    if [[ ! -L "$f" ]]; then
+      check_err "$rel: must be a symlink into ca-certificates/ or additional/"; continue
+    fi
+    target="$(readlink "$f")"
+    if [[ "$target" == /* ]]; then
+      check_err "$rel: symlink must be relative (points to $target)"; continue
+    fi
+    if ! real="$(realpath -e "$f" 2>/dev/null)"; then
+      check_err "$rel: broken symlink -> $target"; continue
+    fi
+    if [[ -z "$(source_of "$real")" ]]; then
+      check_err "$rel: points outside ca-certificates/ and additional/ ($target)"; continue
+    fi
+    if [[ "$(count_certs "$real")" != 1 ]] || ! cert_info "$real"; then
+      check_err "$rel: target is not a single readable certificate"; continue
+    fi
+    if is_expired "$real"; then
+      warn "$rel: expired on $CERT_END (left out of built CA files)"; continue
+    fi
+    if expires_within "$real" "$EXPIRY_WARN_DAYS"; then
+      warn "$rel: expires on $CERT_END"
+    fi
+    ENV_CERTS+=("$f")
+  done
+  (( count )) || warn "environments/$env: no certificates linked"
+}
+
+cmd_check() {
+  resolve_dirs
+  local -a envs=("$@")
+  local env
+  if (( ${#envs[@]} == 0 )); then
+    while IFS= read -r env; do envs+=("$env"); done < <(list_envs)
+  fi
+  check_additional
+  for env in ${envs[@]+"${envs[@]}"}; do
+    require_env "$env"
+    check_env "$env"
+    info "environments/$env: ${#ENV_CERTS[@]} usable certificate(s)"
+  done
+  if (( CHECK_ERRORS )); then
+    die "$CHECK_ERRORS problem(s) found"
+  fi
+  info "OK"
+}
+
+# ------------------------------------------------------------------ build
+
+# build_env ENV OUTFILE ("-" for stdout)
+build_env() {
+  local env="$1" out="$2" f tmpout
+  require_env "$env"
+  CHECK_ERRORS=0
+  check_env "$env"
+  (( CHECK_ERRORS == 0 )) || die "environments/$env has $CHECK_ERRORS problem(s); not building"
+  (( ${#ENV_CERTS[@]} )) || die "environments/$env has no usable certificates; not building"
+
+  make_tmp
+  tmpout="$TMP/bundle.$env"
+  {
+    printf '# CA trust store for environment "%s" - %d certificate(s)\n' "$env" "${#ENV_CERTS[@]}"
+    printf '# Built by trust-store; do not edit.\n'
+    for f in "${ENV_CERTS[@]}"; do
+      printf '\n# %s (%s)\n' "$(basename "$f" .pem)" "$(source_of "$(realpath -e "$f")")"
+      openssl x509 -in "$f"
+    done
+  } >"$tmpout"
+  [[ "$(count_certs "$tmpout")" == "${#ENV_CERTS[@]}" ]] || die "built bundle for $env failed its self-check"
+
+  if [[ "$out" == "-" ]]; then
+    cat "$tmpout"
+  else
+    mkdir -p "$(dirname "$out")"
+    cp "$tmpout" "$out.tmp.$$"
+    chmod 0644 "$out.tmp.$$"
+    mv -f "$out.tmp.$$" "$out"
+    info "built $out (${#ENV_CERTS[@]} certificates)"
+  fi
+}
+
+cmd_build() {
+  local out="" all=0
+  local -a envs=()
+  while (( $# )); do
+    case "$1" in
+      -o|--output) out="${2:?-o needs a value}"; shift 2 ;;
+      --all) all=1; shift ;;
+      -*) die "build: unknown option: $1" ;;
+      *) envs+=("$1"); shift ;;
+    esac
+  done
+  resolve_dirs
+  local env
+  if (( all )); then
+    while IFS= read -r env; do envs+=("$env"); done < <(list_envs)
+  fi
+  (( ${#envs[@]} )) || die "usage: trust-store build [-o FILE] ENV | build --all"
+  [[ -z "$out" || ${#envs[@]} -eq 1 ]] || die "-o can only be used with a single environment"
+  for env in "${envs[@]}"; do
+    build_env "$env" "${out:-$DIST_DIR/$env/ca-bundle.pem}"
+  done
+}
+
+# ----------------------------------------------------------------- verify
+
+cmd_verify() {
+  (( $# >= 1 )) || die "usage: trust-store verify ENV [HOST[:PORT]...]"
+  local env="$1"; shift
+  resolve_dirs
+  require_env "$env"
+  local -a endpoints=("$@")
+  local line
+  if (( ${#endpoints[@]} == 0 )); then
+    local file="$ENV_DIR/$env/endpoints"
+    [[ -f "$file" ]] || die "no hosts given and $file does not exist"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      line="$(tr -d '[:space:]' <<<"$line")"
+      [[ -z "$line" ]] || endpoints+=("$line")
+    done <"$file"
+    (( ${#endpoints[@]} )) || die "$file lists no endpoints"
+  fi
+
+  make_tmp
+  local bundle="$TMP/verify.pem"
+  # Quiet on success; on failure run again so the reasons are shown.
+  ( build_env "$env" "$bundle" ) 2>/dev/null || build_env "$env" "$bundle"
+
+  local -a runner=()
+  if command -v timeout >/dev/null; then runner=(timeout 20); fi
+  local ep host port output failed=0
+  for ep in "${endpoints[@]}"; do
+    host="${ep%%:*}"
+    port=443
+    [[ "$ep" == *:* ]] && port="${ep##*:}"
+    if output="$(${runner[@]+"${runner[@]}"} openssl s_client -connect "$host:$port" -servername "$host" \
+          -CAfile "$bundle" "${ISOLATE[@]}" -verify_return_error -verify_hostname "$host" \
+          </dev/null 2>&1)" && grep -q 'Verify return code: 0 (ok)' <<<"$output"; then
+      echo "ok    $host:$port"
+    else
+      failed=$(( failed + 1 ))
+      line="$(grep -m1 -E 'verify error|Verify return code|errno|error:' <<<"$output" || true)"
+      echo "FAIL  $host:$port  ${line:-connection failed or timed out}"
+    fi
+  done
+  (( failed == 0 )) || die "$failed endpoint(s) do not verify against the '$env' trust store"
+}
+
+# ---------------------------------------------------------------- find-ca
+
+cmd_find_ca() {
+  (( $# >= 1 )) || die "usage: trust-store find-ca HOST[:PORT]..."
+  resolve_dirs
+  make_tmp
+  local -a runner=()
+  if command -v timeout >/dev/null; then runner=(timeout 20); fi
+  local ep host port dir n i f found failed=0
+  local -a untrusted
+  for ep in "$@"; do
+    host="${ep%%:*}"
+    port=443
+    [[ "$ep" == *:* ]] && port="${ep##*:}"
+    dir="$TMP/chain.$host.$port"
+    rm -rf "$dir"; mkdir "$dir"
+    ${runner[@]+"${runner[@]}"} openssl s_client -connect "$host:$port" -servername "$host" \
+      -showcerts </dev/null >"$dir/out" 2>/dev/null || true
+    n="$(split_bundle "$dir/out" "$dir")"
+    echo "$host:$port"
+    if (( n == 0 )); then
+      echo "  could not fetch a certificate chain"
+      failed=$(( failed + 1 ))
+      continue
+    fi
+    # Everything the server sent after its own certificate is an untrusted intermediate.
+    untrusted=()
+    if (( n > 1 )); then
+      for (( i = 2; i <= n; i++ )); do
+        cat "$(printf '%s/%05d.pem' "$dir" "$i")"
+      done >"$dir/untrusted"
+      untrusted=(-untrusted "$dir/untrusted")
+    fi
+    found=0
+    while IFS= read -r f; do
+      if openssl verify "${ISOLATE[@]}" -CAfile "$f" ${untrusted[@]+"${untrusted[@]}"} \
+           -verify_hostname "$host" "$dir/00001.pem" >/dev/null 2>&1; then
+        found=1
+        echo "  $(basename "$f" .pem)  ($(basename "$(dirname "$f")"))"
+      fi
+    done < <(matching_certs '*')
+    if (( ! found )); then
+      echo "  no certificate in ca-certificates/ or additional/ anchors this endpoint"
+      failed=$(( failed + 1 ))
+    fi
+  done
+  (( failed == 0 )) || exit 1
+}
+
+# ------------------------------------------------------------------- main
+
+command -v openssl >/dev/null || die "openssl is required"
+
+cmd="${1:-help}"
+(( $# )) && shift
+case "$cmd" in
+  sync)   cmd_sync "$@" ;;
+  certs)  cmd_certs "$@" ;;
+  link)   cmd_link "$@" ;;
+  unlink) cmd_unlink "$@" ;;
+  show)   cmd_show "$@" ;;
+  check)  cmd_check "$@" ;;
+  build)  cmd_build "$@" ;;
+  verify) cmd_verify "$@" ;;
+  find-ca) cmd_find_ca "$@" ;;
+  help|-h|--help) usage ;;
+  *) err "unknown command: $cmd"; usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,81 @@
+name: Sync CA certificates
+
+# Refreshes ca-certificates/ from the Amazon Linux 2 image and opens (or
+# updates) a pull request when the set of certificates has changed.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Docker image to copy the CA bundle from
+        default: public.ecr.aws/amazonlinux/amazonlinux:2
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-ca-certificates
+  cancel-in-progress: false
+
+env:
+  BRANCH: automation/sync-ca-certificates
+  IMAGE: ${{ inputs.image || 'public.ecr.aws/amazonlinux/amazonlinux:2' }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Copy certificates from the image
+        run: bin/trust-store sync --image "$IMAGE" --update | tee "$RUNNER_TEMP/sync.txt"
+
+      - name: Check environments against the new set
+        id: check
+        continue-on-error: true
+        run: bin/trust-store check 2>&1 | tee "$RUNNER_TEMP/check.txt"
+
+      - name: Open or update pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+        run: |
+          git add --all ca-certificates
+          if git diff --cached --quiet; then
+            echo "ca-certificates/ is already up to date."
+            exit 0
+          fi
+
+          {
+            echo "Automated refresh of \`ca-certificates/\` from \`$IMAGE\`."
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/sync.txt"
+            echo '```'
+            echo
+            if [ "$CHECK_OUTCOME" = success ]; then
+              echo "\`trust-store check\` passes with the new set."
+            else
+              echo "**\`trust-store check\` fails with the new set** - an environment links a certificate that was removed:"
+            fi
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/check.txt"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git commit -m "Sync ca-certificates from $IMAGE"
+          git push --force origin "$BRANCH"
+
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$BRANCH" --base "${{ github.event.repository.default_branch }}" \
+              --title "Sync CA certificates from Amazon Linux 2" --body-file "$RUNNER_TEMP/body.md"
+          fi
